@@ -1,0 +1,7 @@
+    Jalan (di mipmap): #F6E26E
+    Jalan Belum di lalui (depan posisi mobil di mipmap): #F8F4DC
+    Jalan Sudah dilalui (belakang posisi mobil di mipmap): #FCC456
+
+    main_view: P1: X:2880, Y:622. P2: X:0, Y:1800 (kanan-kiri)
+    mipmap: P1: 2871, 5. P2: 2410, 463 (kanan-kiri)
+    speedo: P1: 1549, 1696. P2: 1347, 1759 (kanan-kiri)
