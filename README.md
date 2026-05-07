@@ -78,7 +78,7 @@ Argumen:
 - `--cache-name NAME` - nama file cache di setiap session. Default: `session_cache.json`.
 - `--allow-missing-tesseract` - tetap tulis cache walaupun Tesseract tidak ada. Hanya pakai ini kalau sengaja ingin fallback value.
 - `--workers N` - jumlah worker process OCR paralel. Default: maksimal `4` atau jumlah CPU kalau lebih kecil. Pakai `1` saat debugging.
-- `--opencv-opencl` - aktifkan OpenCV OpenCL untuk preprocessing jika tersedia. Tesseract OCR tetap CPU-based.
+- `--opencv-opencl` - minta OpenCV memakai OpenCL untuk preprocessing jika tersedia. Ini bukan GPU OCR penuh: Tesseract tetap CPU-bound, jadi `--workers` tetap memakai CPU process.
 - `--ocr-padding N` - perluas `SPEEDOMETER_ROI` sebelum OCR. Default `0`. Pakai `4`, `8`, atau `12` kalau angka kepotong di pinggir crop.
 
 OCR mencoba beberapa varian preprocessing, jadi tidak bergantung pada satu mask saja:
@@ -88,6 +88,8 @@ OCR mencoba beberapa varian preprocessing, jadi tidak bergantung pada satu mask 
 - `color_mask_raw` - mask HSV sekitar `#FF636A`.
 - `color_mask_clean` - mask `#FF636A` dengan cleanup morphology.
 - `color_mask_clean_inverted` - versi inverted untuk kasus Tesseract lebih suka text gelap.
+
+Catatan GPU: Intel Arc bisa terbaca sebagai OpenCL device, tetapi engine OCR yang dipakai adalah Tesseract. Tesseract tidak menjalankan pengenalan angka di GPU. Jadi saat `--opencv-opencl` aktif, yang mungkin dibantu GPU hanya sebagian preprocessing OpenCV; proses OCR utama tetap jalan di CPU worker.
 
 Jika OCR gagal dan masuk `fallback_prior` / `fallback_default`, terminal akan menampilkan path image yang gagal, misalnya:
 

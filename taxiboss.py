@@ -114,6 +114,19 @@ def configure_opencv_opencl(enabled: bool) -> str:
     return f"opencv_opencl available={available} active={active} device={device}"
 
 
+def describe_ocr_acceleration(use_opencl: bool, workers: int) -> Dict[str, object]:
+    return {
+        "ocr_engine": "Tesseract CPU",
+        "workers": workers,
+        "worker_type": "CPU process",
+        "opencv_preprocess": "OpenCL requested" if use_opencl else "CPU",
+        "gpu_note": (
+            "Intel Arc/OpenCL can only help OpenCV preprocessing. "
+            "Tesseract digit recognition remains CPU-bound."
+        ),
+    }
+
+
 def make_session_name(prefix: str) -> str:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     clean_prefix = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in prefix)
@@ -388,6 +401,11 @@ def precompute_ocr(args: argparse.Namespace) -> None:
     print_kv("dataset_root", args.dataset_root)
     print_kv("cache_name", args.cache_name)
     print_kv("opencv", opencl_status)
+    workers = max(1, workers_arg)
+    accel = describe_ocr_acceleration(use_opencl, workers)
+    print_kv("ocr_engine", accel["ocr_engine"])
+    print_kv("worker_type", accel["worker_type"])
+    print_kv("gpu_note", accel["gpu_note"])
     available, tesseract_status = is_tesseract_available()
     if not available and not args.allow_missing_tesseract:
         raise SystemExit(
@@ -396,7 +414,6 @@ def precompute_ocr(args: argparse.Namespace) -> None:
         )
 
     sessions = discover_sessions(args.dataset_root)
-    workers = max(1, workers_arg)
     for session in sessions:
         print_section(f"Session: {session.name}")
         print_kv("workers", workers)
@@ -1263,7 +1280,10 @@ def build_parser() -> argparse.ArgumentParser:
     precompute.add_argument(
         "--opencv-opencl",
         action="store_true",
-        help="enable OpenCV OpenCL preprocessing when available; Tesseract OCR itself remains CPU-based",
+        help=(
+            "request OpenCV OpenCL for preprocessing only; Tesseract OCR remains CPU-bound, "
+            "so CPU workers will still be used"
+        ),
     )
     precompute.add_argument(
         "--ocr-padding",

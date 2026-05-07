@@ -62,6 +62,14 @@ def test_precompute_parser_has_parallel_ocr_options():
     assert args.func is taxiboss.precompute_ocr
 
 
+def test_ocr_acceleration_description_is_honest_about_gpu():
+    description = taxiboss.describe_ocr_acceleration(use_opencl=True, workers=20)
+
+    assert description["ocr_engine"] == "Tesseract CPU"
+    assert description["worker_type"] == "CPU process"
+    assert "Tesseract digit recognition remains CPU-bound" in description["gpu_note"]
+
+
 def test_fix_ocr_cache_parser_exposes_advanced_modes():
     parser = taxiboss.build_parser()
 
