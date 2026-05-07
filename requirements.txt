@@ -1,0 +1,11 @@
+keyboard
+mss
+numpy
+onnx
+onnxscript
+opencv-python
+openvino
+pydirectinput
+pytesseract
+pytest
+torch

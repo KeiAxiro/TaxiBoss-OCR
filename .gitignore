@@ -1,0 +1,13 @@
+/dataset/session*
+/artifacts/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+*.egg-info/
+dist/
