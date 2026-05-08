@@ -249,6 +249,23 @@ def parse_speed_text(text: str) -> Optional[float]:
     if not text:
         return None
     normalized = text.replace(",", ".")
+    has_digit = bool(re.search(r"\d", normalized))
+    stripped = normalized.strip()
+    if has_digit or stripped in {"o", "O", "d", "D", "l", "I", "i", "|"}:
+        normalized = normalized.translate(
+            str.maketrans(
+                {
+                    "o": "0",
+                    "O": "0",
+                    "d": "0",
+                    "D": "0",
+                    "l": "1",
+                    "I": "1",
+                    "i": "1",
+                    "|": "1",
+                }
+            )
+        )
     matches = re.findall(r"\d+(?:\.\d+)?", normalized)
     if not matches:
         return None
@@ -262,6 +279,38 @@ def parse_speed_text(text: str) -> Optional[float]:
     if not math.isfinite(speed) or speed < 0 or speed > 500:
         return None
     return speed
+
+
+def focus_speedometer_digits_for_ocr(speed_rgb: Array, padding: int = 4) -> Array:
+    """Crop an OCR input tightly around #FF636A speed digits."""
+    speed_rgb = ensure_rgb_uint8(speed_rgb)
+    mask = mask_from_rgb_hsv_tolerances(speed_rgb, config.SPEED_DIGIT_COLORS) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+
+    height, width = mask.shape
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        (mask > 0).astype(np.uint8), connectivity=8
+    )
+    filtered = np.zeros_like(mask, dtype=np.uint8)
+    min_area = max(1, int(height * width * 0.0002))
+    for label_id in range(1, num_labels):
+        area = int(stats[label_id, cv2.CC_STAT_AREA])
+        if area >= min_area:
+            filtered[labels == label_id] = 255
+
+    ys, xs = np.where(filtered > 0)
+    if xs.size == 0 or ys.size == 0:
+        return speed_rgb.copy()
+
+    pad = max(0, int(padding))
+    x1 = max(0, int(xs.min()) - pad)
+    x2 = min(width, int(xs.max()) + 1 + pad)
+    y1 = max(0, int(ys.min()) - pad)
+    y2 = min(height, int(ys.max()) + 1 + pad)
+    if x2 <= x1 or y2 <= y1:
+        return speed_rgb.copy()
+    return speed_rgb[y1:y2, x1:x2].copy()
 
 
 def _candidate_tesseract_paths() -> Tuple[Path, ...]:

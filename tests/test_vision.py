@@ -5,6 +5,7 @@ import vision_utils
 from vision_utils import (
     clean_action_labels,
     crop_roi,
+    focus_speedometer_digits_for_ocr,
     make_minimap_mask,
     ocr_speed_from_crop,
     parse_speed_text,
@@ -68,8 +69,23 @@ def test_speedometer_ocr_preprocess_ignores_unrelated_colors():
     assert np.count_nonzero(processed) == 0
 
 
+def test_openvino_digit_focus_crops_to_speed_color_bbox():
+    crop = np.zeros((config.SPEEDOMETER_ROI.height, config.SPEEDOMETER_ROI.width, 3), dtype=np.uint8)
+    crop[:, :8] = (255, 255, 255)
+    crop[10:22, 30:42] = (0xFF, 0x63, 0x6A)
+
+    focused = focus_speedometer_digits_for_ocr(crop, padding=2)
+
+    assert focused.shape[0] < crop.shape[0]
+    assert focused.shape[1] < crop.shape[1]
+    assert np.count_nonzero(np.all(focused == (0xFF, 0x63, 0x6A), axis=2)) > 0
+    assert not np.any(np.all(focused == (255, 255, 255), axis=2))
+
+
 def test_parse_speed_text_prefers_dominant_numeric_token():
     assert parse_speed_text("gear 4 speed 128 kmh") == 128.0
+    assert parse_speed_text("1o6") == 106.0
+    assert parse_speed_text("d") == 0.0
     assert parse_speed_text("noise") is None
     assert parse_speed_text("9999") is None
 

@@ -94,7 +94,7 @@ def test_generate_speedometer_roi_debug_images():
 def test_precompute_writes_one_image_cache_without_real_tesseract(tmp_path, monkeypatch):
     write_one_image_session(tmp_path)
 
-    def fake_run_ocr_rows(session, dataset_root, rows, workers=1, use_opencl=False, ocr_padding=0):
+    def fake_run_ocr_rows(session, dataset_root, rows, workers=1, use_opencl=False, ocr_padding=0, **kwargs):
         image_path = session.path / "images" / "frame_000.png"
         speed_rgb = taxiboss.crop_roi(taxiboss.load_rgb_image(image_path), config.SPEEDOMETER_ROI)
         assert speed_rgb.shape == (
@@ -121,6 +121,8 @@ def test_precompute_writes_one_image_cache_without_real_tesseract(tmp_path, monk
             dataset_root=tmp_path,
             cache_name=config.OCR_CACHE_FILENAME,
             allow_missing_tesseract=True,
+            ocr_engine="tesseract",
+            fallback_ocr="none",
         )
     )
 
@@ -140,7 +142,7 @@ def test_precompute_writes_one_image_cache_without_real_tesseract(tmp_path, monk
 def test_precompute_records_fallback_image_path(tmp_path, monkeypatch, capsys):
     write_one_image_session(tmp_path)
 
-    def fake_run_ocr_rows(session, dataset_root, rows, workers=1, use_opencl=False, ocr_padding=0):
+    def fake_run_ocr_rows(session, dataset_root, rows, workers=1, use_opencl=False, ocr_padding=0, **kwargs):
         image_path = session.path / "images" / "frame_000.png"
         return [
             taxiboss.OcrRowResult(
@@ -163,7 +165,7 @@ def test_precompute_records_fallback_image_path(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(taxiboss, "run_ocr_rows", fake_run_ocr_rows)
     # Seed the fallback by making the first row successful and the second fail.
-    def fake_run_ocr_rows_with_prior(session, dataset_root, rows, workers=1, use_opencl=False, ocr_padding=0):
+    def fake_run_ocr_rows_with_prior(session, dataset_root, rows, workers=1, use_opencl=False, ocr_padding=0, **kwargs):
         image_path = session.path / "images" / "frame_000.png"
         return [
             taxiboss.OcrRowResult(0, "images/frame_000.png", str(image_path.resolve()), 77.0, "77", ""),
@@ -176,6 +178,8 @@ def test_precompute_records_fallback_image_path(tmp_path, monkeypatch, capsys):
             dataset_root=tmp_path,
             cache_name=config.OCR_CACHE_FILENAME,
             allow_missing_tesseract=True,
+            ocr_engine="tesseract",
+            fallback_ocr="none",
         )
     )
 
@@ -223,6 +227,8 @@ def test_precompute_refuses_to_write_all_missing_speed_cache(tmp_path, monkeypat
                 dataset_root=tmp_path,
                 cache_name=config.OCR_CACHE_FILENAME,
                 allow_missing_tesseract=False,
+                ocr_engine="tesseract",
+                fallback_ocr="none",
             )
         )
 
@@ -252,6 +258,8 @@ def test_real_one_image_ocr_cache_smoke(tmp_path):
             dataset_root=tmp_path,
             cache_name=config.OCR_CACHE_FILENAME,
             allow_missing_tesseract=False,
+            ocr_engine="tesseract",
+            fallback_ocr="none",
         )
     )
 

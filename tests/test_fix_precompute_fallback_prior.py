@@ -63,7 +63,7 @@ def test_fix_cache_file_reocr_updates_fallback_prior_entry(tmp_path, monkeypatch
         seen_paths.append(image_path)
         return 88.0, "88"
 
-    monkeypatch.setattr(taxiboss, "reocr_speed_for_image_mode", lambda image_path, mode="advanced": fake_reocr(image_path))
+    monkeypatch.setattr(taxiboss, "reocr_speed_for_image_mode_engine", lambda image_path, **kwargs: fake_reocr(image_path))
 
     summary = taxiboss.fix_cache_file(cache_path, tmp_path)
     cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -104,7 +104,7 @@ def test_fix_cache_file_can_resolve_frame_from_row_index(tmp_path, monkeypatch):
         assert image_path == (session / "images" / "frame_001.png").resolve()
         return 91.0, "91"
 
-    monkeypatch.setattr(taxiboss, "reocr_speed_for_image_mode", lambda image_path, mode="advanced": fake_reocr(image_path))
+    monkeypatch.setattr(taxiboss, "reocr_speed_for_image_mode_engine", lambda image_path, **kwargs: fake_reocr(image_path))
 
     summary = taxiboss.fix_cache_file(cache_path, tmp_path)
     cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -134,7 +134,7 @@ def test_fix_cache_file_failure_details_include_image_path(tmp_path, monkeypatch
         encoding="utf-8",
     )
 
-    monkeypatch.setattr(taxiboss, "reocr_speed_for_image_mode", lambda image_path, mode="advanced": (None, ""))
+    monkeypatch.setattr(taxiboss, "reocr_speed_for_image_mode_engine", lambda image_path, **kwargs: (None, ""))
 
     summary = taxiboss.fix_cache_file(cache_path, tmp_path)
 

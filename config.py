@@ -106,14 +106,14 @@ MIN_MASK_AREA_PIXELS = 16
 
 # Model/training defaults.  Keep these conservative: the model is meant to be
 # fast and exportable, not a research benchmark.
-BATCH_SIZE = 32
+BATCH_SIZE = 128
 NUM_EPOCHS = 20
 LEARNING_RATE = 1e-3
 WEIGHT_DECAY = 1e-4
 VALIDATION_FRACTION = 0.2
 RANDOM_SEED = 1337
-NUM_WORKERS = 0
-LOG_INTERVAL = 25
+NUM_WORKERS = 16
+LOG_INTERVAL = 5
 
 MODEL_MAIN_SHAPE = (1, 4, MAIN_VIEW_SIZE[1], MAIN_VIEW_SIZE[0])
 MODEL_MINIMAP_SHAPE = (1, 4, MINIMAP_SIZE[1], MINIMAP_SIZE[0])
@@ -122,6 +122,15 @@ MODEL_SPEED_SHAPE = (1, 1)
 CHECKPOINT_PATH = ARTIFACT_DIR / "best_model.pt"
 ONNX_PATH = ARTIFACT_DIR / "taxiboss_model.onnx"
 OPENVINO_DIR = ARTIFACT_DIR / "openvino"
+OCR_MODEL_DIR = ARTIFACT_DIR / "ocr_models"
+OCR_MODEL_NAME = "text-recognition-0012"
+OCR_MODEL_PRECISION = "FP16"
+OCR_OPENVINO_DEVICE = "AUTO"
+OCR_ENGINE = "openvino"
+OCR_FALLBACK_ENGINE = "tesseract"
+OCR_ASYNC_REQUESTS = 8
+OCR_LOAD_WORKERS = 16
+OCR_BATCH_SIZE = 128
 
 # Inference thresholds and controls.
 ACTION_THRESHOLD = 0.50

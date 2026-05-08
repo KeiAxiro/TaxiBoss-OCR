@@ -8,9 +8,11 @@ import json
 import os
 import random
 import re
+import shutil
 import time
+import urllib.request
 from collections import Counter, deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +44,7 @@ from vision_utils import (
     SpeedOcrFallback,
     clean_action_labels,
     crop_roi,
+    focus_speedometer_digits_for_ocr,
     is_tesseract_available,
     make_main_view_mask,
     make_minimap_mask,
@@ -59,12 +62,25 @@ class HelpfulFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescr
     pass
 
 
+OCR_0012_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz#"
+OCR_0012_URLS = {
+    "FP16": {
+        "xml": "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/text-recognition-0012/FP16/text-recognition-0012.xml",
+        "bin": "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/text-recognition-0012/FP16/text-recognition-0012.bin",
+    },
+    "FP32": {
+        "xml": "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/text-recognition-0012/FP32/text-recognition-0012.xml",
+        "bin": "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/text-recognition-0012/FP32/text-recognition-0012.bin",
+    },
+}
+
+
 def print_section(title: str) -> None:
-    print(f"\n== {title} ==")
+    print(f"\n== {title} ==", flush=True)
 
 
 def print_kv(key: str, value: object) -> None:
-    print(f"  {key:<16} {value}")
+    print(f"  {key:<16} {value}", flush=True)
 
 
 def import_keyboard_module():
@@ -114,7 +130,15 @@ def configure_opencv_opencl(enabled: bool) -> str:
     return f"opencv_opencl available={available} active={active} device={device}"
 
 
-def describe_ocr_acceleration(use_opencl: bool, workers: int) -> Dict[str, object]:
+def describe_ocr_acceleration(use_opencl: bool, workers: int, engine: str, device: str) -> Dict[str, object]:
+    if engine == "openvino":
+        return {
+            "ocr_engine": "OpenVINO AI OCR",
+            "workers": 1,
+            "worker_type": "OpenVINO compiled model",
+            "opencv_preprocess": "OpenCL requested" if use_opencl else "CPU",
+            "gpu_note": f"OCR inference runs on OpenVINO device {device}; Tesseract is used only when fallback is enabled.",
+        }
     return {
         "ocr_engine": "Tesseract CPU",
         "workers": workers,
@@ -125,6 +149,163 @@ def describe_ocr_acceleration(use_opencl: bool, workers: int) -> Dict[str, objec
             "Tesseract digit recognition remains CPU-bound."
         ),
     }
+
+
+def resolve_ocr_model_xml(
+    model_name: str = config.OCR_MODEL_NAME,
+    precision: str = config.OCR_MODEL_PRECISION,
+    model_xml: Optional[Path] = None,
+) -> Path:
+    if model_xml is not None:
+        return Path(model_xml)
+    return config.OCR_MODEL_DIR / model_name / precision / f"{model_name}.xml"
+
+
+def download_text_recognition_0012(precision: str = config.OCR_MODEL_PRECISION, output_dir: Path = config.OCR_MODEL_DIR) -> Path:
+    precision = precision.upper()
+    if precision not in OCR_0012_URLS:
+        raise ValueError(f"unsupported precision {precision!r}; expected FP16 or FP32")
+    model_dir = output_dir / "text-recognition-0012" / precision
+    model_dir.mkdir(parents=True, exist_ok=True)
+    paths = {
+        "xml": model_dir / "text-recognition-0012.xml",
+        "bin": model_dir / "text-recognition-0012.bin",
+    }
+    for suffix, path in paths.items():
+        if path.exists() and path.stat().st_size > 0:
+            print_kv(f"{suffix}_exists", path)
+            continue
+        print_kv(f"download_{suffix}", path)
+        urllib.request.urlretrieve(OCR_0012_URLS[precision][suffix], path)
+    return paths["xml"]
+
+
+def decode_ctc_text_recognition_0012(output: np.ndarray) -> str:
+    logits = np.asarray(output)
+    if logits.ndim == 3 and logits.shape[1] == 1:
+        logits = logits[:, 0, :]
+    elif logits.ndim == 3 and logits.shape[0] == 1:
+        logits = logits[0, :, :]
+    elif logits.ndim != 2:
+        logits = logits.reshape(-1, logits.shape[-1])
+
+    blank_index = len(OCR_0012_CHARS) - 1
+    result = []
+    prev_index = None
+    for index in np.argmax(logits, axis=-1).tolist():
+        index = int(index)
+        if index != blank_index and index != prev_index and 0 <= index < len(OCR_0012_CHARS):
+            result.append(OCR_0012_CHARS[index])
+        prev_index = index
+    return "".join(result)
+
+
+class OpenVinoOcrEngine:
+    def __init__(self, model_xml: Path, device: str = config.OCR_OPENVINO_DEVICE) -> None:
+        import openvino as ov  # type: ignore
+
+        model_xml = Path(model_xml)
+        if not model_xml.exists():
+            raise FileNotFoundError(
+                f"OpenVINO OCR model not found: {model_xml}. "
+                "Run: python taxiboss.py download-ocr-model"
+            )
+        core = ov.Core()
+        self.compiled = core.compile_model(str(model_xml), device)
+        self.input = self.compiled.inputs[0]
+        self.output = self.compiled.outputs[0]
+        self.input_shape = tuple(int(dim) for dim in self.input.shape)
+        self.input_layout = "NHWC" if self.input_shape == (1, 32, 120, 1) else "NCHW"
+        self.device = device
+        self.model_xml = model_xml
+
+    def preprocess_text_recognition_0012(self, speed_rgb: np.ndarray, focus_digits: bool = False) -> np.ndarray:
+        speed_rgb = np.asarray(speed_rgb, dtype=np.uint8)
+        if focus_digits:
+            speed_rgb = focus_speedometer_digits_for_ocr(speed_rgb, padding=4)
+        gray = cv2.cvtColor(speed_rgb, cv2.COLOR_RGB2GRAY)
+        if self.input_layout == "NHWC":
+            resized = cv2.resize(gray, (120, 32), interpolation=cv2.INTER_CUBIC)
+            return resized[None, :, :, None].astype(np.float32)
+        if self.input_layout == "NCHW":
+            resized = cv2.resize(gray, (120, 32), interpolation=cv2.INTER_CUBIC)
+            return resized[None, None, :, :].astype(np.float32)
+        raise ValueError(f"unsupported OCR model input shape: {self.input_shape}")
+
+    def read(self, speed_rgb: np.ndarray) -> Tuple[Optional[float], str]:
+        last_text = ""
+        for focus_digits in (False, True):
+            tensor = self.preprocess_text_recognition_0012(speed_rgb, focus_digits=focus_digits)
+            result = self.compiled({self.input: tensor})[self.output]
+            text = decode_ctc_text_recognition_0012(np.asarray(result))
+            speed = parse_speed_text_for_cache(text)
+            if speed is not None:
+                return speed, text
+            last_text = text
+        return None, last_text
+
+    def _read_many_once(
+        self,
+        speed_rgbs: List[np.ndarray],
+        async_requests: int = config.OCR_ASYNC_REQUESTS,
+        focus_digits: bool = False,
+    ) -> List[Tuple[Optional[float], str]]:
+        if not speed_rgbs:
+            return []
+        request_count = max(1, int(async_requests))
+        if request_count == 1:
+            results = []
+            for speed_rgb in speed_rgbs:
+                tensor = self.preprocess_text_recognition_0012(speed_rgb, focus_digits=focus_digits)
+                result = self.compiled({self.input: tensor})[self.output]
+                text = decode_ctc_text_recognition_0012(np.asarray(result))
+                results.append((parse_speed_text_for_cache(text), text))
+            return results
+
+        requests = [self.compiled.create_infer_request() for _ in range(request_count)]
+        results: List[Optional[Tuple[Optional[float], str]]] = [None] * len(speed_rgbs)
+        in_flight: List[Tuple[int, int]] = []
+        next_index = 0
+
+        while next_index < len(speed_rgbs) or in_flight:
+            while next_index < len(speed_rgbs) and len(in_flight) < request_count:
+                request_id = next(
+                    index
+                    for index in range(request_count)
+                    if all(active_request_id != index for active_request_id, _item_index in in_flight)
+                )
+                tensor = self.preprocess_text_recognition_0012(speed_rgbs[next_index], focus_digits=focus_digits)
+                requests[request_id].start_async({self.input: tensor})
+                in_flight.append((request_id, next_index))
+                next_index += 1
+
+            request_id, item_index = in_flight.pop(0)
+            requests[request_id].wait()
+            output = np.asarray(requests[request_id].get_output_tensor(0).data)
+            text = decode_ctc_text_recognition_0012(output)
+            results[item_index] = (parse_speed_text_for_cache(text), text)
+
+        return [result if result is not None else (None, "") for result in results]
+
+    def read_many(self, speed_rgbs: List[np.ndarray], async_requests: int = config.OCR_ASYNC_REQUESTS) -> List[Tuple[Optional[float], str]]:
+        results = self._read_many_once(speed_rgbs, async_requests=async_requests, focus_digits=False)
+        failed_indices = [index for index, (speed, _text) in enumerate(results) if speed is None]
+        if not failed_indices:
+            return results
+
+        retry_crops = [speed_rgbs[index] for index in failed_indices]
+        retry_results = self._read_many_once(retry_crops, async_requests=async_requests, focus_digits=True)
+        for result_index, retry_result in zip(failed_indices, retry_results):
+            retry_speed, _retry_text = retry_result
+            if retry_speed is not None:
+                results[result_index] = retry_result
+        return results
+
+
+def parse_speed_text_for_cache(text: str) -> Optional[float]:
+    from vision_utils import parse_speed_text
+
+    return parse_speed_text(text)
 
 
 def make_session_name(prefix: str) -> str:
@@ -287,6 +468,10 @@ def ocr_cache_row_worker(
     row: Dict[str, str],
     use_opencl: bool = False,
     ocr_padding: int = 0,
+    ocr_engine: str = "tesseract",
+    ocr_device: str = config.OCR_OPENVINO_DEVICE,
+    ocr_model_xml: Optional[Path] = None,
+    fallback_ocr: str = "none",
 ) -> OcrRowResult:
     if use_opencl:
         configure_opencv_opencl(True)
@@ -295,16 +480,65 @@ def ocr_cache_row_worker(
     image_key = make_image_key(session_path, image_path, row[image_column])
     full_rgb = load_rgb_image(image_path)
     speed_crop = crop_roi_with_padding(full_rgb, config.SPEEDOMETER_ROI, padding=ocr_padding)
+    if ocr_engine == "openvino":
+        if ocr_model_xml is None:
+            ocr_model_xml = resolve_ocr_model_xml()
+        engine = OpenVinoOcrEngine(ocr_model_xml, device=ocr_device)
+        speed, raw_text = engine.read(speed_crop)
+        if speed is None and fallback_ocr == "tesseract":
+            fallback_speed, fallback_text = ocr_speed_from_crop(speed_crop)
+            if fallback_speed is not None:
+                return OcrRowResult(row_index, image_key, str(image_path.resolve()), fallback_speed, f"openvino:{raw_text} | tesseract:{fallback_text}", "")
+        return OcrRowResult(row_index, image_key, str(image_path.resolve()), speed, f"openvino:{raw_text}", "")
+
     speed, raw_text = ocr_speed_from_crop(speed_crop)
-    return OcrRowResult(row_index, image_key, str(image_path.resolve()), speed, raw_text, "")
+    return OcrRowResult(row_index, image_key, str(image_path.resolve()), speed, f"tesseract:{raw_text}", "")
 
 
 def _ocr_cache_row_worker_from_task(task) -> OcrRowResult:
-    session_path, dataset_root, row_index, row, use_opencl, ocr_padding = task
+    (
+        session_path,
+        dataset_root,
+        row_index,
+        row,
+        use_opencl,
+        ocr_padding,
+        ocr_engine,
+        ocr_device,
+        ocr_model_xml,
+        fallback_ocr,
+    ) = task
     try:
-        return ocr_cache_row_worker(session_path, dataset_root, row_index, row, use_opencl, ocr_padding)
+        return ocr_cache_row_worker(
+            session_path,
+            dataset_root,
+            row_index,
+            row,
+            use_opencl,
+            ocr_padding,
+            ocr_engine,
+            ocr_device,
+            ocr_model_xml,
+            fallback_ocr,
+        )
     except Exception as exc:
         return OcrRowResult(row_index, f"row_{row_index}", "", None, "", f"{exc.__class__.__name__}: {exc}")
+
+
+def load_ocr_crop_for_row_task(task) -> Tuple[Optional[Tuple[int, str, Path, np.ndarray]], Optional[OcrRowResult]]:
+    session_path, dataset_root, row_index, row, ocr_padding = task
+    try:
+        image_column = find_image_column(row)
+        image_path = resolve_image_path(session_path, dataset_root, row[image_column])
+        image_key = make_image_key(session_path, image_path, row[image_column])
+        speed_crop = crop_roi_with_padding(
+            load_rgb_image(image_path),
+            config.SPEEDOMETER_ROI,
+            padding=ocr_padding,
+        )
+        return (row_index, image_key, image_path, speed_crop), None
+    except Exception as exc:
+        return None, OcrRowResult(row_index, f"row_{row_index}", "", None, "", f"{exc.__class__.__name__}: {exc}")
 
 
 def run_ocr_rows(
@@ -314,12 +548,85 @@ def run_ocr_rows(
     workers: int = 1,
     use_opencl: bool = False,
     ocr_padding: int = 0,
+    ocr_engine: str = "tesseract",
+    ocr_device: str = config.OCR_OPENVINO_DEVICE,
+    ocr_model_xml: Optional[Path] = None,
+    fallback_ocr: str = "none",
+    async_requests: int = config.OCR_ASYNC_REQUESTS,
+    loader_workers: int = config.OCR_LOAD_WORKERS,
+    ocr_batch_size: int = config.OCR_BATCH_SIZE,
 ) -> List[OcrRowResult]:
+    if ocr_engine == "openvino":
+        if ocr_model_xml is None:
+            ocr_model_xml = resolve_ocr_model_xml()
+        if use_opencl:
+            configure_opencv_opencl(True)
+        engine = OpenVinoOcrEngine(ocr_model_xml, device=ocr_device)
+        results: List[OcrRowResult] = []
+        pending: List[Tuple[int, str, Path, np.ndarray]] = []
+
+        def flush_pending() -> None:
+            if not pending:
+                return
+            crops = [item[3] for item in pending]
+            predictions = engine.read_many(crops, async_requests=async_requests)
+            for (row_index, image_key, image_path, speed_crop), (speed, raw_text) in zip(pending, predictions):
+                if speed is None and fallback_ocr == "tesseract":
+                    fallback_speed, fallback_text = ocr_speed_from_crop(speed_crop)
+                    if fallback_speed is not None:
+                        speed = fallback_speed
+                    raw_text = f"openvino:{raw_text} | tesseract:{fallback_text}"
+                else:
+                    raw_text = f"openvino:{raw_text}"
+                results.append(OcrRowResult(row_index, image_key, str(image_path.resolve()), speed, raw_text, ""))
+            pending.clear()
+
+        batch_limit = max(1, int(ocr_batch_size or 0))
+        load_tasks = [
+            (session.path, dataset_root, row_index, row, ocr_padding)
+            for row_index, row in enumerate(rows)
+        ]
+        load_workers = max(1, int(loader_workers or 1))
+        if load_workers <= 1:
+            loaded_iter = map(load_ocr_crop_for_row_task, load_tasks)
+            for loaded, error_result in loaded_iter:
+                if error_result is not None:
+                    results.append(error_result)
+                    continue
+                assert loaded is not None
+                pending.append(loaded)
+                if len(pending) >= batch_limit:
+                    flush_pending()
+        else:
+            with ThreadPoolExecutor(max_workers=load_workers) as executor:
+                for loaded, error_result in executor.map(load_ocr_crop_for_row_task, load_tasks):
+                    if error_result is not None:
+                        results.append(error_result)
+                        continue
+                    assert loaded is not None
+                    pending.append(loaded)
+                    if len(pending) >= batch_limit:
+                        flush_pending()
+        flush_pending()
+        results.sort(key=lambda item: item.row_index)
+        return results
+
     tasks = [
-        (session.path, dataset_root, row_index, row, use_opencl, ocr_padding)
+        (
+            session.path,
+            dataset_root,
+            row_index,
+            row,
+            use_opencl,
+            ocr_padding,
+            ocr_engine,
+            ocr_device,
+            ocr_model_xml,
+            fallback_ocr,
+        )
         for row_index, row in enumerate(rows)
     ]
-    if workers <= 1:
+    if workers <= 1 or ocr_engine == "openvino":
         return [_ocr_cache_row_worker_from_task(task) for task in tasks]
     with ProcessPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(_ocr_cache_row_worker_from_task, tasks))
@@ -332,6 +639,13 @@ def build_session_cache(
     workers: int = 1,
     use_opencl: bool = False,
     ocr_padding: int = 0,
+    ocr_engine: str = "tesseract",
+    ocr_device: str = config.OCR_OPENVINO_DEVICE,
+    ocr_model_xml: Optional[Path] = None,
+    fallback_ocr: str = "none",
+    async_requests: int = config.OCR_ASYNC_REQUESTS,
+    loader_workers: int = config.OCR_LOAD_WORKERS,
+    ocr_batch_size: int = config.OCR_BATCH_SIZE,
 ) -> Dict[str, object]:
     rows = read_csv_rows(session.csv_path)
     samples: Dict[str, Dict[str, object]] = {}
@@ -346,6 +660,13 @@ def build_session_cache(
         workers=workers,
         use_opencl=use_opencl,
         ocr_padding=ocr_padding,
+        ocr_engine=ocr_engine,
+        ocr_device=ocr_device,
+        ocr_model_xml=ocr_model_xml,
+        fallback_ocr=fallback_ocr,
+        async_requests=async_requests,
+        loader_workers=loader_workers,
+        ocr_batch_size=ocr_batch_size,
     ):
         if result.speed is not None:
             speed = float(result.speed)
@@ -386,6 +707,13 @@ def build_session_cache(
         "workers": workers,
         "opencv_opencl": bool(use_opencl),
         "ocr_padding": int(ocr_padding),
+        "ocr_engine": ocr_engine,
+        "ocr_device": ocr_device if ocr_engine == "openvino" else "CPU",
+        "ocr_model": str(ocr_model_xml) if ocr_model_xml is not None else "",
+        "fallback_ocr": fallback_ocr,
+        "ocr_async_requests": int(async_requests),
+        "ocr_load_workers": int(loader_workers),
+        "ocr_batch_size": int(ocr_batch_size),
         "samples": samples,
         "failures": failures,
         "ocr_fallbacks": ocr_fallbacks,
@@ -396,22 +724,58 @@ def precompute_ocr(args: argparse.Namespace) -> None:
     use_opencl = bool(getattr(args, "opencv_opencl", False))
     workers_arg = int(getattr(args, "workers", 1) or 1)
     ocr_padding = max(0, int(getattr(args, "ocr_padding", 0) or 0))
+    ocr_engine = str(getattr(args, "ocr_engine", config.OCR_ENGINE)).lower()
+    ocr_device = str(getattr(args, "ocr_device", config.OCR_OPENVINO_DEVICE)).upper()
+    fallback_ocr = str(getattr(args, "fallback_ocr", config.OCR_FALLBACK_ENGINE)).lower()
+    ocr_async_requests = max(1, int(getattr(args, "ocr_async_requests", config.OCR_ASYNC_REQUESTS) or 1))
+    ocr_load_workers = max(1, int(getattr(args, "ocr_load_workers", config.OCR_LOAD_WORKERS) or 1))
+    ocr_batch_size = max(1, int(getattr(args, "ocr_batch_size", config.OCR_BATCH_SIZE) or 1))
+    ocr_model_xml = (
+        resolve_ocr_model_xml(
+            model_name=str(getattr(args, "ocr_model", config.OCR_MODEL_NAME)),
+            precision=str(getattr(args, "ocr_precision", config.OCR_MODEL_PRECISION)).upper(),
+            model_xml=getattr(args, "ocr_model_xml", None),
+        )
+        if ocr_engine == "openvino"
+        else None
+    )
     opencl_status = configure_opencv_opencl(use_opencl)
     print_section("Precompute OCR")
     print_kv("dataset_root", args.dataset_root)
     print_kv("cache_name", args.cache_name)
-    print_kv("opencv", opencl_status)
-    workers = max(1, workers_arg)
-    accel = describe_ocr_acceleration(use_opencl, workers)
+    workers = 1 if ocr_engine == "openvino" else max(1, workers_arg)
+    accel = describe_ocr_acceleration(use_opencl, workers, ocr_engine, ocr_device)
+    print_kv("engine", ocr_engine)
+    if ocr_engine == "openvino":
+        print_kv("device", ocr_device)
+        print_kv("model_xml", ocr_model_xml)
+        print_kv("fallback_ocr", fallback_ocr)
+        print_kv("ocr_async_requests", ocr_async_requests)
+        print_kv("ocr_load_workers", ocr_load_workers)
+        print_kv("ocr_batch_size", ocr_batch_size)
+    else:
+        print_kv("opencv", opencl_status)
     print_kv("ocr_engine", accel["ocr_engine"])
     print_kv("worker_type", accel["worker_type"])
     print_kv("gpu_note", accel["gpu_note"])
     available, tesseract_status = is_tesseract_available()
-    if not available and not args.allow_missing_tesseract:
+    needs_tesseract = ocr_engine == "tesseract" or fallback_ocr == "tesseract"
+    if needs_tesseract and not available and not args.allow_missing_tesseract:
         raise SystemExit(
             "Tesseract OCR is not available, so precompute would write -1 speeds. "
             f"Status: {tesseract_status}. Install Tesseract OCR or use --allow-missing-tesseract intentionally."
         )
+    if ocr_engine == "openvino" and (ocr_model_xml is None or not ocr_model_xml.exists()):
+        if getattr(args, "download_missing_model", False):
+            ocr_model_xml = download_text_recognition_0012(
+                precision=str(getattr(args, "ocr_precision", config.OCR_MODEL_PRECISION)).upper(),
+                output_dir=config.OCR_MODEL_DIR,
+            )
+        else:
+            raise SystemExit(
+                f"OpenVINO OCR model not found: {ocr_model_xml}. "
+                "Run: python taxiboss.py download-ocr-model"
+            )
 
     sessions = discover_sessions(args.dataset_root)
     for session in sessions:
@@ -424,6 +788,13 @@ def precompute_ocr(args: argparse.Namespace) -> None:
             workers=workers,
             use_opencl=use_opencl,
             ocr_padding=ocr_padding,
+            ocr_engine=ocr_engine,
+            ocr_device=ocr_device,
+            ocr_model_xml=ocr_model_xml,
+            fallback_ocr=fallback_ocr,
+            async_requests=ocr_async_requests,
+            loader_workers=ocr_load_workers,
+            ocr_batch_size=ocr_batch_size,
         )
         output_path = session.path / args.cache_name
         with output_path.open("w", encoding="utf-8") as handle:
@@ -524,6 +895,37 @@ def reocr_speed_for_image_mode(image_path: Path, mode: str = "advanced") -> Tupl
     return None, " | ".join(attempts)
 
 
+def reocr_speed_for_image_mode_engine(
+    image_path: Path,
+    mode: str = "advanced",
+    ocr_engine: str = "tesseract",
+    ocr_device: str = config.OCR_OPENVINO_DEVICE,
+    ocr_model_xml: Optional[Path] = None,
+    fallback_ocr: str = "none",
+) -> Tuple[Optional[float], str]:
+    if ocr_engine == "tesseract":
+        return reocr_speed_for_image_mode(image_path, mode=mode)
+
+    if ocr_model_xml is None:
+        ocr_model_xml = resolve_ocr_model_xml()
+    engine = OpenVinoOcrEngine(ocr_model_xml, device=ocr_device)
+    paddings = (0,) if mode == "basic" else ((0, 4, 8, 12) if mode == "advanced" else (0, 4, 8, 12, 16, 24))
+    full_rgb = load_rgb_image(image_path)
+    attempts = []
+    for padding in paddings:
+        speed_crop = crop_roi_with_padding(full_rgb, config.SPEEDOMETER_ROI, padding=padding)
+        speed, raw_text = engine.read(speed_crop)
+        attempts.append(f"openvino_pad={padding}:{raw_text}")
+        if speed is not None:
+            return speed, f"openvino_pad={padding}:{raw_text}"
+        if fallback_ocr == "tesseract":
+            fallback_speed, fallback_text = ocr_speed_from_crop(speed_crop)
+            attempts.append(f"tesseract_pad={padding}:{fallback_text}")
+            if fallback_speed is not None:
+                return fallback_speed, f"openvino_pad={padding}:{raw_text} | tesseract_pad={padding}:{fallback_text}"
+    return None, " | ".join(attempts)
+
+
 def choose_recomputed_speed(strict_speed: Optional[float], raw_text: str) -> Tuple[Optional[float], str]:
     digits = re.sub(r"\D", "", raw_text or "")
     if len(digits) >= 4:
@@ -549,6 +951,10 @@ def fix_cache_file(
     dry_run: bool = False,
     backup: bool = False,
     ocr_mode: str = "advanced",
+    ocr_engine: str = "tesseract",
+    ocr_device: str = config.OCR_OPENVINO_DEVICE,
+    ocr_model_xml: Optional[Path] = None,
+    fallback_ocr: str = "none",
 ) -> FixSummary:
     session_path = cache_path.parent
     with cache_path.open("r", encoding="utf-8") as handle:
@@ -573,7 +979,14 @@ def fix_cache_file(
         image_path: Optional[Path] = None
         try:
             image_path = resolve_cached_image_path(session_path, dataset_root, str(image_key), entry, rows_by_key, rows_by_index)
-            strict_speed, raw_text = reocr_speed_for_image_mode(image_path, mode=ocr_mode)
+            strict_speed, raw_text = reocr_speed_for_image_mode_engine(
+                image_path,
+                mode=ocr_mode,
+                ocr_engine=ocr_engine,
+                ocr_device=ocr_device,
+                ocr_model_xml=ocr_model_xml,
+                fallback_ocr=fallback_ocr,
+            )
             speed, recomputed_source = choose_recomputed_speed(strict_speed, raw_text)
         except Exception as exc:
             unchanged += 1
@@ -643,12 +1056,36 @@ def iter_cache_paths(dataset_root: Path, cache_name: str) -> Iterable[Path]:
 
 
 def fix_ocr_cache(args: argparse.Namespace) -> None:
+    ocr_engine = str(getattr(args, "ocr_engine", "tesseract")).lower()
+    ocr_device = str(getattr(args, "ocr_device", config.OCR_OPENVINO_DEVICE)).upper()
+    fallback_ocr = str(getattr(args, "fallback_ocr", "none")).lower()
+    ocr_model_xml = (
+        resolve_ocr_model_xml(
+            model_name=str(getattr(args, "ocr_model", config.OCR_MODEL_NAME)),
+            precision=str(getattr(args, "ocr_precision", config.OCR_MODEL_PRECISION)).upper(),
+            model_xml=getattr(args, "ocr_model_xml", None),
+        )
+        if ocr_engine == "openvino"
+        else None
+    )
     available, tesseract_status = is_tesseract_available()
-    if not available:
+    needs_tesseract = ocr_engine == "tesseract" or fallback_ocr == "tesseract"
+    if needs_tesseract and not available:
         raise SystemExit(
             "Tesseract OCR is not available, so cache entries cannot be fixed. "
             f"Status: {tesseract_status}."
         )
+    if ocr_engine == "openvino" and (ocr_model_xml is None or not ocr_model_xml.exists()):
+        if getattr(args, "download_missing_model", False):
+            ocr_model_xml = download_text_recognition_0012(
+                precision=str(getattr(args, "ocr_precision", config.OCR_MODEL_PRECISION)).upper(),
+                output_dir=config.OCR_MODEL_DIR,
+            )
+        else:
+            raise SystemExit(
+                f"OpenVINO OCR model not found: {ocr_model_xml}. "
+                "Run: python taxiboss.py download-ocr-model"
+            )
 
     total_fixed = 0
     total_targeted = 0
@@ -658,6 +1095,11 @@ def fix_ocr_cache(args: argparse.Namespace) -> None:
     print_kv("cache_name", args.cache_name)
     print_kv("source", args.source)
     print_kv("ocr_mode", args.ocr_mode)
+    print_kv("ocr_engine", ocr_engine)
+    if ocr_engine == "openvino":
+        print_kv("ocr_device", ocr_device)
+        print_kv("ocr_model_xml", ocr_model_xml)
+        print_kv("fallback_ocr", fallback_ocr)
     print_kv("dry_run", args.dry_run)
     for cache_path in iter_cache_paths(args.dataset_root, args.cache_name):
         summary = fix_cache_file(
@@ -667,6 +1109,10 @@ def fix_ocr_cache(args: argparse.Namespace) -> None:
             dry_run=args.dry_run,
             backup=args.backup,
             ocr_mode=args.ocr_mode,
+            ocr_engine=ocr_engine,
+            ocr_device=ocr_device,
+            ocr_model_xml=ocr_model_xml,
+            fallback_ocr=fallback_ocr,
         )
         total_fixed += summary.fixed
         total_targeted += summary.targeted
@@ -732,6 +1178,19 @@ def reset_cache(args: argparse.Namespace) -> None:
         print_kv("deleted", deleted)
 
 
+def download_ocr_model(args: argparse.Namespace) -> None:
+    print_section("Download OCR Model")
+    print_kv("model", args.ocr_model)
+    print_kv("precision", args.ocr_precision)
+    if args.ocr_model != "text-recognition-0012":
+        raise SystemExit(
+            "Automatic download is currently implemented for text-recognition-0012 only. "
+            "text-recognition-resnet-fc needs the Open Model Zoo PyTorch conversion path."
+        )
+    xml_path = download_text_recognition_0012(args.ocr_precision, config.OCR_MODEL_DIR)
+    print_kv("model_xml", xml_path)
+
+
 def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -741,10 +1200,46 @@ def set_seed(seed: int) -> None:
     torch.use_deterministic_algorithms(False)
 
 
-def get_device() -> torch.device:
-    if hasattr(torch, "xpu") and torch.xpu.is_available():  # type: ignore[attr-defined]
-        return torch.device("xpu")
-    return torch.device("cpu")
+def get_torch_device(requested: str = "auto") -> torch.device:
+    requested = requested.lower()
+    if requested not in {"auto", "cpu", "xpu", "cuda"}:
+        raise ValueError(f"unsupported train device {requested!r}")
+
+    xpu_available = bool(hasattr(torch, "xpu") and torch.xpu.is_available())  # type: ignore[attr-defined]
+    cuda_available = torch.cuda.is_available()
+    if requested == "auto":
+        if xpu_available:
+            return torch.device("xpu")
+        if cuda_available:
+            return torch.device("cuda")
+        return torch.device("cpu")
+    if requested == "xpu" and not xpu_available:
+        raise SystemExit(
+            f"PyTorch XPU is not available in this environment. torch={torch.__version__}. "
+            "Install an Intel XPU-enabled PyTorch build to train on Intel Arc."
+        )
+    if requested == "cuda" and not cuda_available:
+        raise SystemExit(
+            f"PyTorch CUDA is not available in this environment. torch={torch.__version__}."
+        )
+    return torch.device(requested)
+
+
+def describe_torch_acceleration() -> Dict[str, object]:
+    payload: Dict[str, object] = {
+        "torch": torch.__version__,
+        "cuda_available": torch.cuda.is_available(),
+        "cuda_devices": torch.cuda.device_count(),
+        "xpu_available": False,
+        "xpu_devices": 0,
+    }
+    if hasattr(torch, "xpu"):
+        try:
+            payload["xpu_available"] = torch.xpu.is_available()  # type: ignore[attr-defined]
+            payload["xpu_devices"] = torch.xpu.device_count()  # type: ignore[attr-defined]
+        except Exception as exc:
+            payload["xpu_error"] = f"{exc.__class__.__name__}: {exc}"
+    return payload
 
 
 def validate_batch_shapes(batch: Dict[str, torch.Tensor]) -> None:
@@ -761,7 +1256,17 @@ def validate_batch_shapes(batch: Dict[str, torch.Tensor]) -> None:
 
 
 def move_batch(batch: Dict[str, torch.Tensor], device: torch.device) -> Dict[str, torch.Tensor]:
-    return {key: value.to(device, non_blocking=False) for key, value in batch.items()}
+    return {key: value.to(device, non_blocking=True) for key, value in batch.items()}
+
+
+def synchronize_torch_device(device: torch.device) -> None:
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    elif device.type == "xpu" and hasattr(torch, "xpu"):
+        try:
+            torch.xpu.synchronize()  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
 
 def run_epoch(
@@ -770,13 +1275,21 @@ def run_epoch(
     criterion: nn.Module,
     optimizer: Optional[torch.optim.Optimizer],
     device: torch.device,
+    epoch: int,
+    total_epochs: int,
+    log_interval: int,
 ) -> float:
     training = optimizer is not None
     model.train(training)
     total_loss = 0.0
     total_samples = 0
+    phase = "train" if training else "val"
+    epoch_start = time.perf_counter()
+    data_start = time.perf_counter()
 
     for step, batch in enumerate(loader):
+        data_sec = time.perf_counter() - data_start
+        step_start = time.perf_counter()
         if step == 0:
             validate_batch_shapes(batch)
         batch = move_batch(batch, device)
@@ -788,36 +1301,90 @@ def run_epoch(
                 loss.backward()
                 optimizer.step()
         batch_size = int(batch["labels"].shape[0])
-        total_loss += float(loss.item()) * batch_size
+        loss_value = float(loss.detach().cpu().item())
+        total_loss += loss_value * batch_size
         total_samples += batch_size
+        should_log = step == 0 or (step + 1) % max(1, log_interval) == 0 or (step + 1) == len(loader)
+        if should_log:
+            synchronize_torch_device(device)
+            elapsed = max(time.perf_counter() - epoch_start, 1e-9)
+            step_sec = time.perf_counter() - step_start
+            avg_loss = total_loss / max(total_samples, 1)
+            print(
+                f"{phase} epoch={epoch:03d}/{total_epochs:03d} "
+                f"step={step + 1:04d}/{len(loader):04d} "
+                f"samples={total_samples}/{len(loader.dataset)} "
+                f"loss={avg_loss:.5f} "
+                f"items/sec={total_samples / elapsed:.1f} "
+                f"data_sec={data_sec:.3f} step_sec={step_sec:.3f}",
+                flush=True,
+            )
+        data_start = time.perf_counter()
     return total_loss / max(total_samples, 1)
 
 
-def make_loader(dataset: TaxiBossDataset, train: bool, use_weighted_sampler: bool) -> DataLoader:
+def make_loader(
+    dataset: TaxiBossDataset,
+    train: bool,
+    use_weighted_sampler: bool,
+    batch_size: int = config.BATCH_SIZE,
+    num_workers: int = config.NUM_WORKERS,
+) -> DataLoader:
     sampler = make_weighted_sampler(dataset.samples) if train and use_weighted_sampler else None
-    return DataLoader(
-        dataset,
-        batch_size=config.BATCH_SIZE,
-        shuffle=train and sampler is None,
-        sampler=sampler,
-        num_workers=config.NUM_WORKERS,
-        pin_memory=False,
-        worker_init_fn=seed_worker,
-    )
+    kwargs: Dict[str, object] = {
+        "batch_size": max(1, int(batch_size)),
+        "shuffle": train and sampler is None,
+        "sampler": sampler,
+        "num_workers": max(0, int(num_workers)),
+        "pin_memory": False,
+        "worker_init_fn": seed_worker,
+    }
+    if int(kwargs["num_workers"]) > 0:
+        kwargs["persistent_workers"] = True
+        kwargs["prefetch_factor"] = 2
+    return DataLoader(dataset, **kwargs)
 
 
 def train_model(args: argparse.Namespace) -> Path:
     set_seed(args.seed)
-    device = get_device()
-    print(f"Using device: {device}")
+    device = get_torch_device(getattr(args, "device", "auto"))
+    accel = describe_torch_acceleration()
+    print_section("Train")
+    print_kv("torch", accel["torch"])
+    print_kv("device", device)
+    print_kv("cuda_available", accel["cuda_available"])
+    print_kv("xpu_available", accel["xpu_available"])
+    print_kv("batch_size", args.batch_size)
+    print_kv("num_workers", args.num_workers)
+    print_kv("log_interval", args.log_interval)
+    if device.type == "cpu":
+        print_kv("acceleration_note", "training uses PyTorch CPU; OpenVINO is used for OCR/inference/export, not PyTorch training")
+    elif device.type == "xpu":
+        print_kv("acceleration_note", "XPU training can still show low GPU usage if PNG decode/OpenCV masks/DataLoader are the bottleneck")
 
     train_dataset, val_dataset, train_sessions, val_sessions = build_datasets(args.dataset_root, args.val_fraction, args.seed)
     print(f"Train sessions: {[session.name for session in train_sessions]}")
     print(f"Validation sessions: {[session.name for session in val_sessions]}")
     print(f"Train samples: {len(train_dataset)}, validation samples: {len(val_dataset) if val_dataset else 0}")
 
-    train_loader = make_loader(train_dataset, train=True, use_weighted_sampler=args.weighted_sampler)
-    val_loader = make_loader(val_dataset, train=False, use_weighted_sampler=False) if val_dataset else None
+    train_loader = make_loader(
+        train_dataset,
+        train=True,
+        use_weighted_sampler=args.weighted_sampler,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+    )
+    val_loader = (
+        make_loader(
+            val_dataset,
+            train=False,
+            use_weighted_sampler=False,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+        )
+        if val_dataset
+        else None
+    )
 
     model = build_model().to(device)
     pos_weight = compute_pos_weight(train_dataset.samples).to(device)
@@ -830,9 +1397,9 @@ def train_model(args: argparse.Namespace) -> Path:
     best_path = args.output
 
     for epoch in range(1, args.epochs + 1):
-        train_loss = run_epoch(model, train_loader, criterion, optimizer, device)
+        train_loss = run_epoch(model, train_loader, criterion, optimizer, device, epoch, args.epochs, args.log_interval)
         if val_loader is not None:
-            val_loss = run_epoch(model, val_loader, criterion, None, device)
+            val_loss = run_epoch(model, val_loader, criterion, None, device, epoch, args.epochs, args.log_interval)
             metric = val_loss
             print(f"Epoch {epoch:03d}/{args.epochs}: train_loss={train_loss:.5f} val_loss={val_loss:.5f}")
         else:
@@ -908,6 +1475,284 @@ def export_model(args: argparse.Namespace) -> None:
     convert_openvino(args.onnx, args.openvino_dir)
 
 
+def collect_benchmark_items(dataset_root: Path, limit: int, seed: int) -> List[Tuple[int, Path, str]]:
+    sessions = discover_sessions(dataset_root)
+    items: List[Tuple[int, Path, str]] = []
+    for session in sessions:
+        rows = read_csv_rows(session.csv_path)
+        for row_index, row in enumerate(rows):
+            try:
+                image_column = find_image_column(row)
+                image_path = resolve_image_path(session.path, dataset_root, row[image_column])
+                image_key = f"{session.name}/{make_image_key(session.path, image_path, row[image_column])}"
+                items.append((row_index, image_path, image_key))
+            except Exception:
+                continue
+    rng = random.Random(seed)
+    rng.shuffle(items)
+    return items[: max(1, int(limit))]
+
+
+def load_benchmark_crops(items: List[Tuple[int, Path, str]], padding: int = 0) -> Tuple[List[np.ndarray], List[Dict[str, object]], float]:
+    crops: List[np.ndarray] = []
+    metadata: List[Dict[str, object]] = []
+    start = time.perf_counter()
+    for row_index, image_path, image_key in items:
+        full_rgb = load_rgb_image(image_path)
+        crop = crop_roi_with_padding(full_rgb, config.SPEEDOMETER_ROI, padding=padding)
+        crops.append(crop)
+        metadata.append({"row_index": row_index, "image_path": str(image_path.resolve()), "image_key": image_key})
+    return crops, metadata, time.perf_counter() - start
+
+
+def benchmark_openvino_ocr(
+    device: str,
+    crops: List[np.ndarray],
+    model_xml: Path,
+    async_requests: int,
+) -> Dict[str, object]:
+    compile_start = time.perf_counter()
+    engine = OpenVinoOcrEngine(model_xml, device=device)
+    compile_sec = time.perf_counter() - compile_start
+    infer_start = time.perf_counter()
+    predictions = engine.read_many(crops, async_requests=async_requests)
+    infer_sec = time.perf_counter() - infer_start
+    parsed = sum(1 for speed, _text in predictions if speed is not None)
+    return {
+        "engine": "openvino",
+        "device": device,
+        "compile_sec": compile_sec,
+        "infer_sec": infer_sec,
+        "total_sec": compile_sec + infer_sec,
+        "items": len(crops),
+        "items_per_sec": len(crops) / max(infer_sec, 1e-9),
+        "parsed": parsed,
+        "failed": len(crops) - parsed,
+        "predictions": [{"speed": speed, "text": text} for speed, text in predictions],
+    }
+
+
+def benchmark_tesseract_ocr(crops: List[np.ndarray]) -> Dict[str, object]:
+    start = time.perf_counter()
+    predictions = [ocr_speed_from_crop(crop) for crop in crops]
+    infer_sec = time.perf_counter() - start
+    parsed = sum(1 for speed, _text in predictions if speed is not None)
+    return {
+        "engine": "tesseract",
+        "device": "CPU",
+        "compile_sec": 0.0,
+        "infer_sec": infer_sec,
+        "total_sec": infer_sec,
+        "items": len(crops),
+        "items_per_sec": len(crops) / max(infer_sec, 1e-9),
+        "parsed": parsed,
+        "failed": len(crops) - parsed,
+        "predictions": [{"speed": speed, "text": text} for speed, text in predictions],
+    }
+
+
+def write_benchmark_outputs(
+    output_dir: Path,
+    metadata: List[Dict[str, object]],
+    crops: List[np.ndarray],
+    load_sec: float,
+    results: List[Dict[str, object]],
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tesseract_result = next((result for result in results if result["engine"] == "tesseract" and result["device"] == "CPU"), None)
+    if tesseract_result is not None:
+        tesseract_predictions = list(tesseract_result["predictions"])
+        for result in results:
+            if result["engine"] != "openvino":
+                continue
+            compared = 0
+            agree = 0
+            disagreements = 0
+            for prediction, tesseract_prediction in zip(result["predictions"], tesseract_predictions):
+                speed = prediction["speed"]
+                tesseract_speed = tesseract_prediction["speed"]
+                if speed is None or tesseract_speed is None:
+                    continue
+                compared += 1
+                if abs(float(speed) - float(tesseract_speed)) <= 0.5:
+                    agree += 1
+                else:
+                    disagreements += 1
+            result["agreement_with_tesseract"] = {
+                "compared": compared,
+                "agree": agree,
+                "disagree": disagreements,
+            }
+
+    summary = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "load_crop_sec": load_sec,
+        "items": len(crops),
+        "debug_artifacts": str((output_dir / "debug").resolve()),
+        "results": [
+            {key: value for key, value in result.items() if key != "predictions"}
+            for result in results
+        ],
+    }
+    with (output_dir / "benchmark_summary.json").open("w", encoding="utf-8") as handle:
+        json.dump(summary, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+    with (output_dir / "benchmark_predictions.csv").open("w", newline="", encoding="utf-8") as handle:
+        fieldnames = ["engine", "device", "index", "image_key", "image_path", "speed", "text"]
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for result in results:
+            for index, prediction in enumerate(result["predictions"]):
+                row = dict(metadata[index])
+                writer.writerow(
+                    {
+                        "engine": result["engine"],
+                        "device": result["device"],
+                        "index": index,
+                        "image_key": row["image_key"],
+                        "image_path": row["image_path"],
+                        "speed": prediction["speed"],
+                        "text": prediction["text"],
+                    }
+                )
+
+    sample_dir = output_dir / "samples"
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    for index, crop in enumerate(crops[: min(8, len(crops))]):
+        cv2.imwrite(str(sample_dir / f"{index:03d}_speedometer_crop.png"), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
+        focus = focus_speedometer_digits_for_ocr(crop, padding=4)
+        cv2.imwrite(str(sample_dir / f"{index:03d}_openvino_focus.png"), cv2.cvtColor(focus, cv2.COLOR_RGB2BGR))
+        for variant_name, variant_image in make_speedometer_ocr_variants(crop):
+            cv2.imwrite(str(sample_dir / f"{index:03d}_{variant_name}.png"), variant_image)
+
+    debug_root = output_dir / "debug"
+    debug_root.mkdir(parents=True, exist_ok=True)
+    for result in results:
+        engine = str(result["engine"])
+        device = str(result["device"])
+        engine_dir = debug_root / f"{engine}_{device}".replace(" ", "_")
+        engine_dir.mkdir(parents=True, exist_ok=True)
+
+        with (engine_dir / "predictions.csv").open("w", newline="", encoding="utf-8") as handle:
+            fieldnames = ["index", "image_key", "image_path", "speed", "text", "status"]
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for index, prediction in enumerate(result["predictions"]):
+                row = dict(metadata[index])
+                writer.writerow(
+                    {
+                        "index": index,
+                        "image_key": row["image_key"],
+                        "image_path": row["image_path"],
+                        "speed": prediction["speed"],
+                        "text": prediction["text"],
+                        "status": "parsed" if prediction["speed"] is not None else "failed",
+                    }
+                )
+
+        failures_dir = engine_dir / "failures"
+        failures_dir.mkdir(parents=True, exist_ok=True)
+        failure_count = 0
+        for index, prediction in enumerate(result["predictions"]):
+            if prediction["speed"] is not None:
+                continue
+            failure_count += 1
+            if failure_count > 16:
+                continue
+            crop = crops[index]
+            cv2.imwrite(str(failures_dir / f"{index:03d}_speedometer_crop.png"), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
+            focus = focus_speedometer_digits_for_ocr(crop, padding=4)
+            cv2.imwrite(str(failures_dir / f"{index:03d}_openvino_focus.png"), cv2.cvtColor(focus, cv2.COLOR_RGB2BGR))
+            for variant_name, variant_image in make_speedometer_ocr_variants(crop):
+                cv2.imwrite(str(failures_dir / f"{index:03d}_{variant_name}.png"), variant_image)
+
+    if tesseract_result is not None:
+        comparisons_dir = debug_root / "comparisons"
+        comparisons_dir.mkdir(parents=True, exist_ok=True)
+        tesseract_predictions = list(tesseract_result["predictions"])
+        for result in results:
+            if result["engine"] != "openvino":
+                continue
+            device = str(result["device"])
+            with (comparisons_dir / f"openvino_{device}_vs_tesseract.csv").open("w", newline="", encoding="utf-8") as handle:
+                fieldnames = [
+                    "index",
+                    "image_key",
+                    "image_path",
+                    "openvino_speed",
+                    "openvino_text",
+                    "tesseract_speed",
+                    "tesseract_text",
+                    "status",
+                ]
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                writer.writeheader()
+                for index, (prediction, tesseract_prediction) in enumerate(zip(result["predictions"], tesseract_predictions)):
+                    row = dict(metadata[index])
+                    speed = prediction["speed"]
+                    tesseract_speed = tesseract_prediction["speed"]
+                    if speed is None or tesseract_speed is None:
+                        status = "missing"
+                    elif abs(float(speed) - float(tesseract_speed)) <= 0.5:
+                        status = "agree"
+                    else:
+                        status = "disagree"
+                    writer.writerow(
+                        {
+                            "index": index,
+                            "image_key": row["image_key"],
+                            "image_path": row["image_path"],
+                            "openvino_speed": speed,
+                            "openvino_text": prediction["text"],
+                            "tesseract_speed": tesseract_speed,
+                            "tesseract_text": tesseract_prediction["text"],
+                            "status": status,
+                        }
+                    )
+
+
+def benchmark_ocr(args: argparse.Namespace) -> None:
+    output_dir = args.output_dir
+    if args.clean and output_dir.exists():
+        shutil.rmtree(output_dir)
+    print_section("Benchmark OCR")
+    print_kv("dataset_root", args.dataset_root)
+    print_kv("limit", args.limit)
+    print_kv("output_dir", output_dir)
+    devices = [device.upper() for device in args.openvino_devices.split(",") if device.strip()]
+    model_xml = resolve_ocr_model_xml(
+        model_name=args.ocr_model,
+        precision=args.ocr_precision,
+        model_xml=args.ocr_model_xml,
+    )
+    if not model_xml.exists() and args.download_missing_model:
+        model_xml = download_text_recognition_0012(args.ocr_precision, config.OCR_MODEL_DIR)
+
+    items = collect_benchmark_items(args.dataset_root, args.limit, args.seed)
+    crops, metadata, load_sec = load_benchmark_crops(items, padding=args.ocr_padding)
+    print_kv("load_crop_sec", f"{load_sec:.4f}")
+
+    results: List[Dict[str, object]] = []
+    if args.include_openvino:
+        for device in devices:
+            try:
+                result = benchmark_openvino_ocr(device, crops, model_xml, args.ocr_async_requests)
+                results.append(result)
+                print_kv(f"openvino_{device}", f"{result['items_per_sec']:.2f} items/sec parsed={result['parsed']}/{result['items']}")
+            except Exception as exc:
+                print_kv(f"openvino_{device}", f"failed: {exc}")
+    if args.include_tesseract:
+        result = benchmark_tesseract_ocr(crops)
+        results.append(result)
+        print_kv("tesseract_CPU", f"{result['items_per_sec']:.2f} items/sec parsed={result['parsed']}/{result['items']}")
+
+    write_benchmark_outputs(output_dir, metadata, crops, load_sec, results)
+    print_kv("summary", output_dir / "benchmark_summary.json")
+    print_kv("predictions", output_dir / "benchmark_predictions.csv")
+    print_kv("debug", output_dir / "debug")
+
+
 def sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -959,14 +1804,34 @@ class StuckStateMachine:
 
 
 class SpeedReader:
-    def __init__(self) -> None:
-        self.ocr = SpeedOcrFallback()
+    def __init__(
+        self,
+        ocr_engine: str = "tesseract",
+        ocr_device: str = config.OCR_OPENVINO_DEVICE,
+        ocr_model_xml: Optional[Path] = None,
+        fallback_ocr: str = "none",
+    ) -> None:
+        self.ocr_engine_name = ocr_engine
+        self.fallback_ocr = fallback_ocr
+        self.openvino_engine = (
+            OpenVinoOcrEngine(ocr_model_xml or resolve_ocr_model_xml(), device=ocr_device)
+            if ocr_engine == "openvino"
+            else None
+        )
+        self.tesseract_ocr = SpeedOcrFallback()
         self.last_read_at = 0.0
         self.last_speed = config.SPEED_MISSING_VALUE
 
     def read(self, now: float, speed_rgb: np.ndarray) -> float:
         if now - self.last_read_at >= config.SPEED_OCR_INTERVAL_SEC:
-            self.last_speed, _source = self.ocr.read(speed_rgb)
+            if self.openvino_engine is not None:
+                speed, _raw_text = self.openvino_engine.read(speed_rgb)
+                if speed is None and self.fallback_ocr == "tesseract":
+                    speed, _source = self.tesseract_ocr.read(speed_rgb)
+                if speed is not None:
+                    self.last_speed = float(speed)
+            else:
+                self.last_speed, _source = self.tesseract_ocr.read(speed_rgb)
             self.last_read_at = now
         return self.last_speed
 
@@ -1016,7 +1881,23 @@ def run_inference(args: argparse.Namespace) -> None:
 
     pydirectinput.PAUSE = 0.0
     runner = OpenVinoRunner(args.model_xml, args.device)
-    speed_reader = SpeedReader()
+    ocr_model_xml = (
+        resolve_ocr_model_xml(
+            model_name=args.ocr_model,
+            precision=args.ocr_precision,
+            model_xml=args.ocr_model_xml,
+        )
+        if args.ocr_engine == "openvino"
+        else None
+    )
+    if args.ocr_engine == "openvino" and not ocr_model_xml.exists():
+        raise SystemExit(f"OpenVINO OCR model not found: {ocr_model_xml}. Run: python taxiboss.py download-ocr-model")
+    speed_reader = SpeedReader(
+        ocr_engine=args.ocr_engine,
+        ocr_device=args.ocr_device,
+        ocr_model_xml=ocr_model_xml,
+        fallback_ocr=args.fallback_ocr,
+    )
     stuck = StuckStateMachine()
     logits_buffer: Deque[np.ndarray] = deque(maxlen=config.SMOOTHING_WINDOW)
     min_frame_time = 1.0 / max(args.fps_limit, 1.0)
@@ -1092,6 +1973,7 @@ def write_roi_debug_images(image_path: Path, output_dir: Path) -> Dict[str, Path
     minimap_mask = make_minimap_mask(minimap_resized_rgb) * 255
     speed_zoom_bgr = cv2.resize(cv2.cvtColor(speed_crop_rgb, cv2.COLOR_RGB2BGR), None, fx=4.0, fy=4.0, interpolation=cv2.INTER_NEAREST)
     speed_threshold = preprocess_speedometer_for_ocr(speed_crop_rgb)
+    speed_openvino_focus = focus_speedometer_digits_for_ocr(speed_crop_rgb, padding=4)
     speed_variants = make_speedometer_ocr_variants(speed_crop_rgb)
     speed, raw_text = ocr_speed_from_crop(speed_crop_rgb)
     tesseract_available, tesseract_status = is_tesseract_available()
@@ -1107,6 +1989,7 @@ def write_roi_debug_images(image_path: Path, output_dir: Path) -> Dict[str, Path
         "speedometer_crop": output_dir / "speedometer_crop.png",
         "speedometer_zoom": output_dir / "speedometer_zoom4x.png",
         "speedometer_threshold": output_dir / "speedometer_ocr_threshold.png",
+        "speedometer_openvino_focus": output_dir / "speedometer_openvino_focus.png",
         "speedometer_ocr": output_dir / "speedometer_ocr.json",
     }
     for variant_name, _variant_image in speed_variants:
@@ -1121,6 +2004,7 @@ def write_roi_debug_images(image_path: Path, output_dir: Path) -> Dict[str, Path
     assert cv2.imwrite(str(outputs["speedometer_crop"]), cv2.cvtColor(speed_crop_rgb, cv2.COLOR_RGB2BGR))
     assert cv2.imwrite(str(outputs["speedometer_zoom"]), speed_zoom_bgr)
     assert cv2.imwrite(str(outputs["speedometer_threshold"]), speed_threshold)
+    assert cv2.imwrite(str(outputs["speedometer_openvino_focus"]), cv2.cvtColor(speed_openvino_focus, cv2.COLOR_RGB2BGR))
     variant_summary = {}
     for variant_name, variant_image in speed_variants:
         assert cv2.imwrite(str(outputs[f"speedometer_variant_{variant_name}"]), variant_image)
@@ -1245,6 +2129,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  python taxiboss.py collect --monitor 1\n"
             "  python taxiboss.py precompute-ocr\n"
             "  python taxiboss.py debug-roi dataset\\session_x\\images\\frame_00000030.png\n"
+            "  python taxiboss.py benchmark-ocr --openvino-devices CPU,GPU,NPU\n"
             "  python taxiboss.py reset-cache --dry-run\n"
             "  python taxiboss.py train --epochs 20\n"
             "  python taxiboss.py export\n"
@@ -1272,6 +2157,46 @@ def build_parser() -> argparse.ArgumentParser:
     precompute.add_argument("--cache-name", type=str, default=config.OCR_CACHE_FILENAME, help="cache filename written inside each session")
     precompute.add_argument("--allow-missing-tesseract", action="store_true", help="allow cache generation even when OCR binary is missing")
     precompute.add_argument(
+        "--ocr-engine",
+        choices=("openvino", "tesseract"),
+        default=config.OCR_ENGINE,
+        help="OCR backend for speedometer recognition",
+    )
+    precompute.add_argument(
+        "--ocr-device",
+        choices=("AUTO", "CPU", "GPU", "NPU"),
+        default=config.OCR_OPENVINO_DEVICE,
+        help="OpenVINO target device when --ocr-engine openvino",
+    )
+    precompute.add_argument(
+        "--ocr-model",
+        choices=("text-recognition-0012", "text-recognition-resnet-fc"),
+        default=config.OCR_MODEL_NAME,
+        help="OpenVINO OCR model family",
+    )
+    precompute.add_argument("--ocr-precision", choices=("FP16", "FP32"), default=config.OCR_MODEL_PRECISION)
+    precompute.add_argument("--ocr-model-xml", type=Path, default=None, help="explicit OpenVINO OCR .xml model path")
+    precompute.add_argument("--download-missing-model", action="store_true", help="download text-recognition-0012 if the default model is missing")
+    precompute.add_argument("--fallback-ocr", choices=("none", "tesseract"), default=config.OCR_FALLBACK_ENGINE, help="fallback OCR engine when OpenVINO cannot parse a speed")
+    precompute.add_argument(
+        "--ocr-async-requests",
+        type=int,
+        default=config.OCR_ASYNC_REQUESTS,
+        help="number of OpenVINO async infer requests for static-batch OCR; ignored by Tesseract",
+    )
+    precompute.add_argument(
+        "--ocr-load-workers",
+        type=int,
+        default=config.OCR_LOAD_WORKERS,
+        help="parallel image decode/crop workers feeding OpenVINO OCR; ignored by Tesseract",
+    )
+    precompute.add_argument(
+        "--ocr-batch-size",
+        type=int,
+        default=config.OCR_BATCH_SIZE,
+        help="number of speedometer crops queued per OpenVINO OCR burst",
+    )
+    precompute.add_argument(
         "--workers",
         type=int,
         default=max(1, min(os.cpu_count() or 1, 4)),
@@ -1292,6 +2217,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="expand SPEEDOMETER_ROI by this many pixels before OCR; useful only if digits are clipped",
     )
     precompute.set_defaults(func=precompute_ocr)
+
+    download_ocr = subparsers.add_parser(
+        "download-ocr-model",
+        help="download the default OpenVINO OCR model",
+        description=(
+            "Download text-recognition-0012 FP16/FP32 OpenVINO IR files into artifacts/ocr_models. "
+            "This is the lightweight model used by --ocr-engine openvino by default."
+        ),
+        formatter_class=HelpfulFormatter,
+    )
+    download_ocr.add_argument("--ocr-model", choices=("text-recognition-0012", "text-recognition-resnet-fc"), default=config.OCR_MODEL_NAME)
+    download_ocr.add_argument("--ocr-precision", choices=("FP16", "FP32"), default=config.OCR_MODEL_PRECISION)
+    download_ocr.set_defaults(func=download_ocr_model)
 
     fix = subparsers.add_parser(
         "fix-ocr-cache",
@@ -1317,6 +2255,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="advanced",
         help="how hard to try OCR during cache repair",
     )
+    fix.add_argument("--ocr-engine", choices=("openvino", "tesseract"), default="tesseract", help="OCR backend for cache repair")
+    fix.add_argument("--ocr-device", choices=("AUTO", "CPU", "GPU", "NPU"), default=config.OCR_OPENVINO_DEVICE, help="OpenVINO target device when --ocr-engine openvino")
+    fix.add_argument("--ocr-model", choices=("text-recognition-0012", "text-recognition-resnet-fc"), default=config.OCR_MODEL_NAME)
+    fix.add_argument("--ocr-precision", choices=("FP16", "FP32"), default=config.OCR_MODEL_PRECISION)
+    fix.add_argument("--ocr-model-xml", type=Path, default=None)
+    fix.add_argument("--download-missing-model", action="store_true", help="download text-recognition-0012 if needed")
+    fix.add_argument("--fallback-ocr", choices=("none", "tesseract"), default="none", help="fallback OCR engine when OpenVINO cannot parse a speed")
     fix.add_argument("--failure-list", type=Path, default=config.ARTIFACT_DIR / "fallback_prior_failures.json", help="JSON file containing failed OCR rows and image paths")
     fix.set_defaults(func=fix_ocr_cache)
 
@@ -1339,6 +2284,10 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--learning-rate", type=float, default=config.LEARNING_RATE, help="AdamW learning rate")
     train.add_argument("--val-fraction", type=float, default=config.VALIDATION_FRACTION, help="fraction of sessions used for validation")
     train.add_argument("--seed", type=int, default=config.RANDOM_SEED, help="random seed for split and training")
+    train.add_argument("--device", choices=("auto", "cpu", "xpu", "cuda"), default="auto", help="PyTorch training device; xpu requires an Intel XPU-enabled PyTorch build")
+    train.add_argument("--batch-size", type=int, default=config.BATCH_SIZE, help="training batch size; larger batches can keep XPU busier")
+    train.add_argument("--num-workers", type=int, default=config.NUM_WORKERS, help="DataLoader worker processes for image decode/crop/preprocess")
+    train.add_argument("--log-interval", type=int, default=config.LOG_INTERVAL, help="print batch progress every N steps")
     train.add_argument("--weighted-sampler", action="store_true", help="sample rare action combinations more often")
     train.set_defaults(func=train_model)
 
@@ -1348,11 +2297,42 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--openvino-dir", type=Path, default=config.OPENVINO_DIR, help="OpenVINO IR output directory")
     export.set_defaults(func=export_model)
 
+    benchmark = subparsers.add_parser(
+        "benchmark-ocr",
+        help="benchmark OpenVINO OCR devices against Tesseract",
+        description=(
+            "Sample dataset images, crop SPEEDOMETER_ROI once, then compare OpenVINO OCR "
+            "on CPU/GPU/NPU/AUTO and Tesseract. Writes JSON, CSV, and debug crop/mask images."
+        ),
+        formatter_class=HelpfulFormatter,
+    )
+    benchmark.add_argument("--dataset-root", type=Path, default=config.DATASET_ROOT, help="dataset root containing session folders")
+    benchmark.add_argument("--limit", type=int, default=128, help="number of frames to sample")
+    benchmark.add_argument("--seed", type=int, default=config.RANDOM_SEED, help="random seed used to shuffle sampled frames")
+    benchmark.add_argument("--output-dir", type=Path, default=config.ARTIFACT_DIR / "benchmark_ocr", help="benchmark artifact directory")
+    benchmark.add_argument("--clean", action="store_true", help="delete output directory before writing a fresh benchmark")
+    benchmark.add_argument("--include-openvino", action=argparse.BooleanOptionalAction, default=True, help="include or skip OpenVINO OCR runs")
+    benchmark.add_argument("--include-tesseract", action=argparse.BooleanOptionalAction, default=True, help="include or skip Tesseract OCR run")
+    benchmark.add_argument("--openvino-devices", type=str, default="CPU,GPU,NPU", help="comma-separated OpenVINO devices to test")
+    benchmark.add_argument("--ocr-model", choices=("text-recognition-0012", "text-recognition-resnet-fc"), default=config.OCR_MODEL_NAME, help="OpenVINO OCR model family to benchmark")
+    benchmark.add_argument("--ocr-precision", choices=("FP16", "FP32"), default=config.OCR_MODEL_PRECISION, help="OpenVINO IR precision for the OCR model")
+    benchmark.add_argument("--ocr-model-xml", type=Path, default=None, help="explicit OpenVINO OCR .xml model path")
+    benchmark.add_argument("--download-missing-model", action="store_true", help="download text-recognition-0012 if the default model is missing")
+    benchmark.add_argument("--ocr-padding", type=int, default=0, help="expand SPEEDOMETER_ROI before benchmark OCR")
+    benchmark.add_argument("--ocr-async-requests", type=int, default=config.OCR_ASYNC_REQUESTS, help="OpenVINO async infer requests per device")
+    benchmark.set_defaults(func=benchmark_ocr)
+
     infer = subparsers.add_parser("infer", help="run real-time OpenVINO inference and keyboard control", formatter_class=HelpfulFormatter)
     infer.add_argument("--model-xml", type=Path, default=config.OPENVINO_DIR / "taxiboss_model.xml", help="OpenVINO .xml model path")
     infer.add_argument("--device", type=str, default="AUTO", help="OpenVINO device such as AUTO, CPU, GPU, or NPU")
     infer.add_argument("--monitor", type=int, default=1, help="mss monitor index used for screen capture")
     infer.add_argument("--fps-limit", type=float, default=config.INFERENCE_FPS_LIMIT, help="maximum inference loop FPS")
+    infer.add_argument("--ocr-engine", choices=("openvino", "tesseract"), default=config.OCR_ENGINE, help="speedometer OCR backend")
+    infer.add_argument("--ocr-device", choices=("AUTO", "CPU", "GPU", "NPU"), default=config.OCR_OPENVINO_DEVICE, help="OpenVINO OCR device")
+    infer.add_argument("--ocr-model", choices=("text-recognition-0012", "text-recognition-resnet-fc"), default=config.OCR_MODEL_NAME)
+    infer.add_argument("--ocr-precision", choices=("FP16", "FP32"), default=config.OCR_MODEL_PRECISION)
+    infer.add_argument("--ocr-model-xml", type=Path, default=None)
+    infer.add_argument("--fallback-ocr", choices=("none", "tesseract"), default=config.OCR_FALLBACK_ENGINE)
     infer.set_defaults(func=run_inference)
 
     debug = subparsers.add_parser(
