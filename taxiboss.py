@@ -362,6 +362,30 @@ def screen_to_rgb(frame) -> np.ndarray:
     return cv2.cvtColor(arr, cv2.COLOR_BGRA2RGB)
 
 
+def jpeg_write_params(quality: int = config.COLLECTOR_JPEG_QUALITY) -> List[int]:
+    quality = max(1, min(100, int(quality)))
+    params = [
+        cv2.IMWRITE_JPEG_QUALITY,
+        quality,
+        cv2.IMWRITE_JPEG_OPTIMIZE,
+        1,
+    ]
+    if hasattr(cv2, "IMWRITE_JPEG_LUMA_QUALITY"):
+        params.extend([cv2.IMWRITE_JPEG_LUMA_QUALITY, quality])
+    if hasattr(cv2, "IMWRITE_JPEG_CHROMA_QUALITY"):
+        params.extend([cv2.IMWRITE_JPEG_CHROMA_QUALITY, quality])
+    if hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444"):
+        params.extend([cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444])
+    return params
+
+
+def save_rgb_jpeg(path: Path, rgb: np.ndarray, quality: int = config.COLLECTOR_JPEG_QUALITY) -> None:
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    ok = cv2.imwrite(str(path), bgr, jpeg_write_params(quality))
+    if not ok:
+        raise IOError(f"failed to write screenshot: {path}")
+
+
 def save_rgb_png(path: Path, rgb: np.ndarray) -> None:
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     ok = cv2.imwrite(str(path), bgr, [cv2.IMWRITE_PNG_COMPRESSION, config.COLLECTOR_PNG_COMPRESSION])
@@ -434,9 +458,17 @@ def collect_data(args: argparse.Namespace) -> Path:
                         continue
 
                     rgb = screen_to_rgb(sct.grab(monitor))
-                    filename = f"frame_{saved_count:08d}.png"
+                    extension = config.COLLECTOR_IMAGE_EXTENSION.lower()
+                    if not extension.startswith("."):
+                        extension = f".{extension}"
+                    filename = f"frame_{saved_count:08d}{extension}"
                     relative_path = f"{config.COLLECTOR_SCREENSHOT_DIRNAME}/{filename}"
-                    save_rgb_png(image_dir / filename, rgb)
+                    if extension in {".jpg", ".jpeg"}:
+                        save_rgb_jpeg(image_dir / filename, rgb)
+                    elif extension == ".png":
+                        save_rgb_png(image_dir / filename, rgb)
+                    else:
+                        raise ValueError(f"unsupported collector image extension: {extension}")
                     writer.writerow([relative_path, f"{now:.6f}", datetime.now().isoformat(timespec="milliseconds"), frame_index, *labels])
                     saved_count += 1
                     frame_index += 1
@@ -1176,6 +1208,186 @@ def reset_cache(args: argparse.Namespace) -> None:
         print_kv("would_delete", len(seen))
     else:
         print_kv("deleted", deleted)
+
+
+@dataclass(frozen=True)
+class ImageMigrationSummary:
+    session: str
+    scanned: int
+    converted: int
+    already_jpeg: int
+    csv_updates: int
+    cache_updates: int
+    removed_originals: int
+
+
+def _image_ref_with_suffix(value: str, suffix: str = ".jpg") -> str:
+    raw = value.strip().strip('"')
+    if not raw:
+        return value
+    path = Path(raw)
+    if path.suffix.lower() in {".jpg", ".jpeg"}:
+        return raw
+    return str(path.with_suffix(suffix))
+
+
+def _replace_known_image_refs(value: object, replacements: Dict[str, str]) -> object:
+    if not isinstance(value, str):
+        return value
+    if value in replacements:
+        return replacements[value]
+    normalized = value.replace("\\", "/")
+    if normalized in replacements:
+        return replacements[normalized]
+    return value
+
+
+def _migrate_cache_image_refs(cache_path: Path, replacements: Dict[str, str], dry_run: bool) -> int:
+    if not cache_path.exists():
+        return 0
+    with cache_path.open("r", encoding="utf-8") as handle:
+        cache = json.load(handle)
+
+    updates = 0
+    samples = cache.get("samples")
+    if isinstance(samples, dict):
+        migrated_samples: Dict[str, object] = {}
+        for key, entry in samples.items():
+            new_key = _replace_known_image_refs(key, replacements)
+            if new_key != key:
+                updates += 1
+            if isinstance(entry, dict):
+                migrated_entry = dict(entry)
+                for field in ("image_key", "image_path"):
+                    if field in migrated_entry:
+                        migrated_value = _replace_known_image_refs(migrated_entry[field], replacements)
+                        if migrated_value != migrated_entry[field]:
+                            updates += 1
+                            migrated_entry[field] = migrated_value
+                entry = migrated_entry
+            migrated_samples[str(new_key)] = entry
+        cache["samples"] = migrated_samples
+
+    fallbacks = cache.get("ocr_fallbacks")
+    if isinstance(fallbacks, list):
+        for fallback in fallbacks:
+            if not isinstance(fallback, dict):
+                continue
+            for field in ("image_key", "image_path"):
+                if field not in fallback:
+                    continue
+                migrated_value = _replace_known_image_refs(fallback[field], replacements)
+                if migrated_value != fallback[field]:
+                    updates += 1
+                    fallback[field] = migrated_value
+
+    if updates and not dry_run:
+        with cache_path.open("w", encoding="utf-8") as handle:
+            json.dump(cache, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+    return updates
+
+
+def _write_jpeg_verified(source_path: Path, target_path: Path, quality: int) -> None:
+    image_bgr = cv2.imread(str(source_path), cv2.IMREAD_COLOR)
+    if image_bgr is None:
+        raise FileNotFoundError(f"failed to read image: {source_path}")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = target_path.with_name(f"{target_path.stem}.tmp{target_path.suffix}")
+    ok = cv2.imwrite(str(temp_path), image_bgr, jpeg_write_params(quality))
+    if not ok:
+        raise IOError(f"failed to write jpeg: {temp_path}")
+    verified = cv2.imread(str(temp_path), cv2.IMREAD_COLOR)
+    if verified is None or verified.shape[:2] != image_bgr.shape[:2]:
+        temp_path.unlink(missing_ok=True)
+        raise IOError(f"jpeg verification failed: {temp_path}")
+    temp_path.replace(target_path)
+
+
+def migrate_dataset_images_to_jpeg(args: argparse.Namespace) -> None:
+    print_section("Migrate Dataset Images To JPEG")
+    print_kv("dataset_root", args.dataset_root)
+    print_kv("quality", args.quality)
+    print_kv("keep_originals", args.keep_originals)
+    print_kv("dry_run", args.dry_run)
+
+    summaries: List[ImageMigrationSummary] = []
+    for session in discover_sessions(args.dataset_root):
+        rows = read_csv_rows(session.csv_path)
+        if not rows:
+            summaries.append(ImageMigrationSummary(session.name, 0, 0, 0, 0, 0, 0))
+            continue
+
+        fieldnames = list(rows[0].keys())
+        replacements: Dict[str, str] = {}
+        converted = 0
+        already_jpeg = 0
+        csv_updates = 0
+        removed_originals = 0
+
+        for row in rows:
+            image_column = find_image_column(row)
+            original_value = row[image_column]
+            image_path = resolve_image_path(session.path, args.dataset_root, original_value)
+            suffix = image_path.suffix.lower()
+            if suffix in {".jpg", ".jpeg"}:
+                already_jpeg += 1
+                continue
+
+            target_path = image_path.with_suffix(".jpg")
+            new_value = _image_ref_with_suffix(original_value, ".jpg")
+            old_key = make_image_key(session.path, image_path, original_value)
+            new_key = make_image_key(session.path, target_path, new_value)
+            replacements[original_value] = new_value
+            replacements[original_value.replace("\\", "/")] = new_value.replace("\\", "/")
+            replacements[old_key] = new_key
+            replacements[str(image_path.resolve())] = str(target_path.resolve())
+            replacements[str(image_path.resolve()).replace("\\", "/")] = str(target_path.resolve()).replace("\\", "/")
+
+            if row[image_column] != new_value:
+                row[image_column] = new_value
+                csv_updates += 1
+
+            if not args.dry_run and not target_path.exists():
+                _write_jpeg_verified(image_path, target_path, args.quality)
+            converted += 1
+
+            if not args.keep_originals and not args.dry_run and image_path.exists():
+                image_path.unlink()
+                removed_originals += 1
+
+        cache_updates = _migrate_cache_image_refs(session.cache_path, replacements, args.dry_run)
+
+        if csv_updates and not args.dry_run:
+            with session.csv_path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+
+        summary = ImageMigrationSummary(
+            session=session.name,
+            scanned=len(rows),
+            converted=converted,
+            already_jpeg=already_jpeg,
+            csv_updates=csv_updates,
+            cache_updates=cache_updates,
+            removed_originals=removed_originals,
+        )
+        summaries.append(summary)
+        print(
+            f"  {session.name}: scanned={summary.scanned} converted={summary.converted} "
+            f"already_jpeg={summary.already_jpeg} csv_updates={summary.csv_updates} "
+            f"cache_updates={summary.cache_updates} removed_originals={summary.removed_originals}"
+        )
+
+    print_section("JPEG Migration Summary")
+    print_kv("sessions", len(summaries))
+    print_kv("scanned", sum(item.scanned for item in summaries))
+    print_kv("converted", sum(item.converted for item in summaries))
+    print_kv("already_jpeg", sum(item.already_jpeg for item in summaries))
+    print_kv("csv_updates", sum(item.csv_updates for item in summaries))
+    print_kv("cache_updates", sum(item.cache_updates for item in summaries))
+    print_kv("removed_originals", sum(item.removed_originals for item in summaries))
 
 
 def download_ocr_model(args: argparse.Namespace) -> None:
@@ -2276,6 +2488,21 @@ def build_parser() -> argparse.ArgumentParser:
     reset.add_argument("--keep-backups", action="store_true", help="delete only main cache files, keeping .bak backup files")
     reset.add_argument("--dry-run", action="store_true", help="print files that would be deleted without deleting them")
     reset.set_defaults(func=reset_cache)
+
+    migrate = subparsers.add_parser(
+        "migrate-images-jpeg",
+        help="convert dataset screenshots to lightweight JPEG files",
+        description=(
+            "Convert non-JPEG dataset images referenced by session CSV files to high-quality JPEG, "
+            "then update CSV image_path values and session OCR cache keys."
+        ),
+        formatter_class=HelpfulFormatter,
+    )
+    migrate.add_argument("--dataset-root", type=Path, default=config.DATASET_ROOT, help="dataset root containing session folders")
+    migrate.add_argument("--quality", type=int, default=config.COLLECTOR_JPEG_QUALITY, help="JPEG quality used for conversion")
+    migrate.add_argument("--keep-originals", action="store_true", help="keep the original PNG/BMP/WebP files after verified JPEG conversion")
+    migrate.add_argument("--dry-run", action="store_true", help="print the migration plan without writing files")
+    migrate.set_defaults(func=migrate_dataset_images_to_jpeg)
 
     train = subparsers.add_parser("train", help="train the action model", formatter_class=HelpfulFormatter)
     train.add_argument("--dataset-root", type=Path, default=config.DATASET_ROOT, help="dataset root containing session folders")

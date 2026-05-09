@@ -47,7 +47,7 @@ Lihat bantuan per command:
 
 ### `collect`
 
-Merekam screenshot penuh dan label tombol `W/A/S/D` saat kamu nyetir manual. Idle frame tidak disimpan kecuali pakai `--save-idle`.
+Merekam screenshot penuh JPEG high quality dan label tombol `W/A/S/D` saat kamu nyetir manual. Idle frame tidak disimpan kecuali pakai `--save-idle`.
 
 ```powershell
 .\.venv\Scripts\python.exe taxiboss.py collect [args]
@@ -65,6 +65,18 @@ Argumen:
 - `--duration N` - durasi rekam dalam detik. `0` berarti sampai tombol stop.
 - `--save-idle` - simpan frame saat tidak ada tombol `W/A/S/D`.
 - `--active-only` - alias lama untuk skip idle frame.
+
+### `migrate-images-jpeg`
+
+Mengubah dataset lama non-JPEG menjadi JPEG ringan dibaca, lalu update `driving_log.csv` dan `session_cache.json` supaya key gambar tetap cocok.
+
+```powershell
+.\.venv\Scripts\python.exe taxiboss.py migrate-images-jpeg
+```
+
+- `--quality N` - kualitas JPEG. Default: `95`.
+- `--keep-originals` - jangan hapus PNG lama setelah JPEG terverifikasi.
+- `--dry-run` - lihat jumlah file/key yang akan berubah tanpa menulis file.
 
 ### `precompute-ocr`
 
@@ -119,7 +131,7 @@ Kalau OpenVINO terasa lambat, coba NPU, async request, loader worker, dan batch 
 
 Catatan performa: `text-recognition-0012` IR memiliki batch statis `1`, jadi program memakai beberapa infer request async, bukan batch tensor besar. Di mesin ini NPU lebih cepat dari GPU/CPU untuk smoke test OCR crop.
 
-Kalau NPU terlihat tidak sampai 100%, itu belum tentu bug. Pipeline masih punya bagian Python/OpenCV yang berjalan di CPU: baca PNG, crop ROI, resize, susun tensor, fallback Tesseract, dan tulis cache. Model OCR `text-recognition-0012` juga kecil dan batch-nya statis `1`, jadi NPU sering menunggu pekerjaan berikutnya dari CPU. `benchmark-ocr` bisa terlihat 100% karena crop sudah berada di RAM saat tahap infer diukur, sedangkan `precompute-ocr` harus membaca file dataset sambil berjalan.
+Kalau NPU terlihat tidak sampai 100%, itu belum tentu bug. Pipeline masih punya bagian Python/OpenCV yang berjalan di CPU: baca JPEG/PNG, crop ROI, resize, susun tensor, fallback Tesseract, dan tulis cache. Model OCR `text-recognition-0012` juga kecil dan batch-nya statis `1`, jadi NPU sering menunggu pekerjaan berikutnya dari CPU. `benchmark-ocr` bisa terlihat 100% karena crop sudah berada di RAM saat tahap infer diukur, sedangkan `precompute-ocr` harus membaca file dataset sambil berjalan.
 
 Balik ke Tesseract penuh:
 
@@ -345,7 +357,7 @@ Argumen:
 - `--seed N` - random seed split/training.
 - `--device auto|cpu|xpu|cuda` - device PyTorch untuk training. Default: `auto`.
 - `--batch-size N` - batch size training. Batch lebih besar sering membuat XPU lebih sibuk.
-- `--num-workers N` - jumlah worker DataLoader untuk decode PNG, crop ROI, mask OpenCV, dan augmentasi.
+- `--num-workers N` - jumlah worker DataLoader untuk decode JPEG/PNG, crop ROI, mask OpenCV, dan augmentasi.
 - `--log-interval N` - tampilkan progress batch setiap N step.
 - `--weighted-sampler` - sampling rare action lebih sering.
 
@@ -354,7 +366,7 @@ Catatan device:
 - Jika PyTorch yang terinstall adalah build CPU, training akan memakai CPU walaupun OpenVINO bisa melihat Intel Arc/NPU.
 - Intel Arc untuk training butuh PyTorch build yang mendukung `torch.xpu`. OpenVINO GPU/NPU tidak otomatis membuat PyTorch training jalan di GPU.
 - NPU umumnya dipakai untuk inference OpenVINO, bukan training PyTorch model ini.
-- GPU/XPU usage rendah saat training biasanya karena CPU masih sibuk baca PNG full screenshot, crop ROI, membuat mask OpenCV, dan augmentasi. Model training-nya kecil, jadi XPU sering selesai lebih cepat daripada DataLoader menyiapkan batch berikutnya.
+- GPU/XPU usage rendah saat training biasanya karena CPU masih sibuk baca JPEG full screenshot, crop ROI, membuat mask OpenCV, dan augmentasi. Model training-nya kecil, jadi XPU sering selesai lebih cepat daripada DataLoader menyiapkan batch berikutnya.
 
 Contoh paksa CPU:
 
